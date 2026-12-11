@@ -1,0 +1,326 @@
+# Made by Malek khallouf
+name: Build Signed APK (any project)
+
+on:
+  push:
+    paths:
+      - 'project.zip'
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: اسم التطبيق (لمشاريع HTML)
+        default: MyApp
+      package_id:
+        description: معرّف الحزمة (لمشاريع HTML)
+        default: com.malek.app
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+env:
+  APP_NAME: ${{ inputs.app_name || 'MyApp' }}
+  PACKAGE_ID: ${{ inputs.package_id || 'com.malek.app' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: فك الضغط وتحديد نوع المشروع
+        run: |
+          rm -rf app_src && mkdir app_src
+          unzip -q project.zip -d app_src
+          rm -rf app_src/__MACOSX
+          ROOT="$PWD/app_src"
+          while [ "$(ls -A "$ROOT" | wc -l)" -eq 1 ] && [ -d "$ROOT/$(ls -A "$ROOT")" ]; do
+            ROOT="$ROOT/$(ls -A "$ROOT")"
+          done
+          if [ -f "$ROOT/pubspec.yaml" ]; then TYPE=flutter
+          elif [ -f "$ROOT/settings.gradle" ] || [ -f "$ROOT/settings.gradle.kts" ]; then TYPE=gradle
+          elif [ -f "$ROOT/package.json" ]; then TYPE=node
+          elif ls "$ROOT"/*.html >/dev/null 2>&1; then TYPE=html
+          else
+            echo "نوع المشروع غير معروف. محتوى الملف:"
+            find "$ROOT" -maxdepth 2
+            exit 1
+          fi
+          echo "النوع: $TYPE"
+          echo "ROOT=$ROOT" >> $GITHUB_ENV
+          echo "TYPE=$TYPE" >> $GITHUB_ENV
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Node
+        if: env.TYPE == 'node'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Flutter
+        if: env.TYPE == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: تجهيز مشاريع Node (Capacitor أو ويب)
+        if: env.TYPE == 'node'
+        working-directory: ${{ env.ROOT }}
+        run: |
+          npm install
+          if ls capacitor.config.* >/dev/null 2>&1; then
+            if grep -q '"build"' package.json; then npm run build; fi
+            if [ ! -d android ]; then npx cap add android; fi
+            npx cap sync android
+            echo "ROOT=$PWD/android" >> $GITHUB_ENV
+            echo "TYPE=gradle" >> $GITHUB_ENV
+          else
+            npm run build
+            for d in dist build out www; do
+              if [ -d "$d" ]; then echo "HTMLDIR=$PWD/$d" >> $GITHUB_ENV; break; fi
+            done
+            echo "TYPE=html" >> $GITHUB_ENV
+          fi
+
+      - name: تغليف HTML داخل مشروع أندرويد
+        if: env.TYPE == 'html'
+        run: |
+          SRC="${HTMLDIR:-$ROOT}"
+          if [ ! -f "$SRC/index.html" ]; then
+            cp "$(ls "$SRC"/*.html | head -1)" "$SRC/index.html"
+          fi
+          W="$PWD/wrapper"
+          PKG_DIR=$(echo "$PACKAGE_ID" | tr . /)
+          mkdir -p "$W/app/src/main/assets" "$W/app/src/main/java/$PKG_DIR"
+          cp -r "$SRC"/. "$W/app/src/main/assets/"
+
+          cat > "$W/settings.gradle" <<EOF
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Wrapper"
+          include ':app'
+          EOF
+
+          cat > "$W/build.gradle" <<EOF
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > "$W/gradle.properties" <<EOF
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+
+          cat > "$W/app/build.gradle" <<EOF
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace '$PACKAGE_ID'
+              compileSdk 34
+              defaultConfig {
+                  applicationId '$PACKAGE_ID'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode ${{ github.run_number }}
+                  versionName '1.0.${{ github.run_number }}'
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled true
+                      shrinkResources true
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+                  }
+              }
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          EOF
+
+          cat > "$W/app/src/main/AndroidManifest.xml" <<EOF
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="$APP_NAME"
+                  android:allowBackup="false"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > "$W/app/src/main/java/$PKG_DIR/MainActivity.kt" <<EOF
+          // Made by Malek khallouf
+          package $PACKAGE_ID
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.webkit.WebView
+
+          class MainActivity : Activity() {
+              private lateinit var web: WebView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  web = WebView(this)
+                  val s = web.settings
+                  s.javaScriptEnabled = true
+                  s.domStorageEnabled = true
+                  s.allowFileAccess = true
+                  s.mediaPlaybackRequiresUserGesture = false
+                  setContentView(web)
+                  web.loadUrl("file:///android_asset/index.html")
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (web.canGoBack()) web.goBack() else super.onBackPressed()
+              }
+          }
+          EOF
+
+          echo "ROOT=$W" >> $GITHUB_ENV
+          echo "TYPE=gradle" >> $GITHUB_ENV
+
+      - name: تجهيز Gradle wrapper
+        if: env.TYPE == 'gradle'
+        working-directory: ${{ env.ROOT }}
+        run: |
+          if [ ! -f gradlew ]; then
+            gradle wrapper --gradle-version 8.7
+          fi
+
+      - name: البناء (Release)
+        working-directory: ${{ env.ROOT }}
+        run: |
+          if [ "$TYPE" = "flutter" ]; then
+            flutter pub get
+            flutter build apk --release
+          else
+            chmod +x gradlew
+            ./gradlew assembleRelease --no-daemon
+          fi
+
+      - name: التوقيع
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          APK=$(find "$ROOT" -name "*.apk" -path "*release*" | head -1)
+          if [ -z "$APK" ]; then
+            echo "لم يُعثر على APK:"
+            find "$ROOT" -name "*.apk"
+            exit 1
+          fi
+          echo "APK: $APK"
+
+          REPO_KS=$(find . -maxdepth 4 \( -name "*.jks" -o -name "*.keystore" \) | head -1)
+          if [ -n "$KEYSTORE_BASE64" ] || [ -n "$REPO_KS" ]; then
+            if [ -n "$KEYSTORE_BASE64" ]; then
+              printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > release.jks
+            else
+              cp "$REPO_KS" release.jks
+              echo "تم استخدام المفتاح من المستودع: $REPO_KS"
+            fi
+            KS_PASS=$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '\r\n')
+            K_PASS=$(printf '%s' "$KEY_PASSWORD" | tr -d '\r\n')
+            if [ -z "$K_PASS" ]; then K_PASS="$KS_PASS"; fi
+            WANT=$(printf '%s' "$KEY_ALIAS" | tr -d '\r\n ')
+
+            keytool -list -keystore release.jks -storepass "$KS_PASS" > list.txt 2>&1 || {
+              echo "::error::تعذّر قراءة ملف المفاتيح: كلمة KEYSTORE_PASSWORD خاطئة أو KEYSTORE_BASE64 غير صحيح"
+              exit 1
+            }
+            echo "الإدخالات الموجودة في الملف:"
+            grep -E "Entry|entry" list.txt | sed 's/,.*,/ ->/' || true
+
+            ALIASES=$(grep "PrivateKeyEntry" list.txt | cut -d, -f1)
+            if [ -z "$ALIASES" ]; then
+              echo "::error::الملف لا يحتوي مفتاحًا خاصًا (PrivateKeyEntry). أنشئ ملفًا جديدًا"
+              exit 1
+            fi
+            ALIAS=$(printf '%s\n' "$ALIASES" | grep -ix "$WANT" | head -1 || true)
+            if [ -z "$ALIAS" ]; then
+              ALIAS=$(printf '%s\n' "$ALIASES" | head -1)
+              echo "::warning::KEY_ALIAS لا يطابق أي مفتاح، سيُستخدم المفتاح الموجود: $ALIAS"
+            fi
+            echo "الاسم المستخدم: $ALIAS"
+          else
+            echo "::warning::لا توجد أسرار توقيع ولا ملف مفتاح، سيُستخدم مفتاح مؤقت"
+            keytool -genkeypair -keystore release.jks -alias tmp -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass android -keypass android -dname "CN=Temp"
+            KS_PASS=android; K_PASS=android; ALIAS=tmp
+          fi
+
+          $BT/zipalign -f -p 4 "$APK" aligned.apk
+          $BT/apksigner sign \
+            --ks release.jks \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass pass:"$KS_PASS" \
+            --key-pass pass:"$K_PASS" \
+            --out app-signed.apk aligned.apk
+          $BT/apksigner verify app-signed.apk
+          rm -f release.jks list.txt
+          ls -lh app-signed.apk
+
+      - name: رفع الـ APK (Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-signed-apk
+          path: app-signed.apk
+
+      - name: نشر الـ APK كـ Release (رابط تحميل مباشر)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: app-signed.apk
